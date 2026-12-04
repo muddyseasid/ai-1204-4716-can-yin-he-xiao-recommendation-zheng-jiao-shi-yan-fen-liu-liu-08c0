@@ -116,6 +116,63 @@ class TestOrthoHasher(unittest.TestCase):
         self.assertEqual(after_trip.breaker_state, "OPEN")
         self.assertEqual(after_trip.breaker_version, 2)
 
+    def test_half_open_routes_only_probe_bucket_to_treatment_and_rest_to_control(self) -> None:
+        """HALF_OPEN releases only the small probe bucket; all other traffic stays on fallback."""
+        self.store.save_breaker_state(
+            layer_id="layer_rank",
+            state="HALF_OPEN",
+            fallback_variant="control",
+            reason_code="MANUAL_HALF_OPEN",
+            reason_detail="probe window",
+            srm_p_value=None,
+            uplift_delta=None,
+            expected_version=1,
+            half_open_at="2020-01-01T00:00:00Z",
+            probe_ratio=0.1,
+            probe_start_ts=1735689600,
+            probe_end_ts=1735689600 + 3600,
+        )
+        users = [f"half_u_{i}" for i in range(400)]
+        decisions = [self.hasher.route_user(u, "layer_rank", request_ts=1735689600 + 10) for u in users]
+        probe_users = [d for d in decisions if d.probe_traffic]
+        fallback_users = [d for d in decisions if not d.probe_traffic]
+        self.assertGreater(len(probe_users), 0)
+        self.assertGreater(len(fallback_users), 0)
+        self.assertLess(len(probe_users) / len(decisions), 0.2)
+        for d in fallback_users:
+            self.assertEqual(d.variant_id, "control")
+            self.assertTrue(d.forced_control_fallback)
+            self.assertEqual(d.reason_code, "HALF_OPEN_CONTROL_FALLBACK")
+        for d in probe_users:
+            self.assertFalse(d.forced_control_fallback)
+            self.assertIn(d.variant_id, ("control", "rerank_v2"))
+            self.assertEqual(d.breaker_state, "HALF_OPEN")
+            self.assertEqual(d.reason_code, "HALF_OPEN_PROBE_BUCKET")
+
+    def test_half_open_outside_probe_window_falls_back_to_control(self) -> None:
+        self.store.save_breaker_state(
+            layer_id="layer_rank",
+            state="HALF_OPEN",
+            fallback_variant="control",
+            reason_code="MANUAL_HALF_OPEN",
+            reason_detail="probe window",
+            srm_p_value=None,
+            uplift_delta=None,
+            expected_version=1,
+            half_open_at="2020-01-01T00:00:00Z",
+            probe_ratio=0.5,
+            probe_start_ts=1735689600,
+            probe_end_ts=1735689600 + 3600,
+        )
+        decisions = [
+            self.hasher.route_user(f"window_u_{i}", "layer_rank", request_ts=1735689600 + 7200)
+            for i in range(20)
+        ]
+        for d in decisions:
+            self.assertEqual(d.variant_id, "control")
+            self.assertTrue(d.forced_control_fallback)
+            self.assertFalse(d.probe_traffic)
+
     def test_cross_layer_orthogonality_passes_chi_square_independence(self) -> None:
         users = [f"ortho_user_{i:05d}" for i in range(1200)]
         audit = self.hasher.audit_orthogonality("layer_recall", "layer_rank", users)

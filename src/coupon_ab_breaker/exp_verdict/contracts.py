@@ -22,6 +22,7 @@ class ReconciliationAudit:
     breaker_propagation_ok: bool
     reconciliation_ok: bool
     findings: tuple[str, ...]
+    half_open_probe_receipt_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +38,7 @@ class ReconciliationAudit:
             "breaker_propagation_ok": self.breaker_propagation_ok,
             "reconciliation_ok": self.reconciliation_ok,
             "findings": list(self.findings),
+            "half_open_probe_receipt_count": self.half_open_probe_receipt_count,
         }
 
 

@@ -13,7 +13,7 @@
   3. `mutex_arbiter`：黑名单/白名单/灰名单/互斥域规则顺序无关优先级裁决与 `[start, end)` 半开归因窗口。
   4. `srm_watchdog`：Pearson 卡方拟合优度与纯标准库正则化不完全伽马 p 值计算、零转化/空曝光安全除零保护。
   5. `cuped_estimator`：严格 `event_ts < experiment_start_ts` 的 Point-in-Time 协变量切片、Welford 单趟方差/协方差计算与 SNIPS 首屏展位倾向去偏。
-  6. `breaker_controller`：`CLOSED / OPEN / HALF_OPEN` 熔断状态机、乐观锁防陈旧覆盖与 SQLite WAL 即时状态写回。
+  6. `breaker_controller`：`CLOSED / OPEN / HALF_OPEN` 熔断状态机、冷却门禁半开试探（冷却未满禁止进入半开，进入半开只按 `probe_ratio` 释放试探桶，其余流量回落对照组，评估仅用试探期样本，样本不足保持半开、试探失败恢复熔断）、乐观锁防陈旧覆盖与 SQLite WAL 即时状态写回。
   7. `exp_verdict`：跨模块状态传播核验、分桶与回执对账及带 SHA-256 校验码的可复核裁决单。
 
 ## 快速运行

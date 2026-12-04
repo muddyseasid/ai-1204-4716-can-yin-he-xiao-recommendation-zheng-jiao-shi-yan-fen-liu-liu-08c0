@@ -100,6 +100,7 @@ class AssignmentReceipt:
     matched_rule_type: str | None
     candidate_rule_ids: tuple[str, ...]
     reason_code: str
+    probe_traffic: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +120,7 @@ class AssignmentReceipt:
             "matched_rule_type": self.matched_rule_type,
             "candidate_rule_ids": list(self.candidate_rule_ids),
             "reason_code": self.reason_code,
+            "probe_traffic": self.probe_traffic,
         }
 
 

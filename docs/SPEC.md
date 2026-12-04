@@ -7,10 +7,10 @@
 | 表名 | 主键 | 核心字段 | 跨模块状态传播作用 |
 | --- | --- | --- | --- |
 | `layers` | `layer_id` | `salt`, `total_buckets`, `allocations_json`, `experiment_start_ts`, `version`, `topology_hash` | M1 乐观锁写入；M2/M3 读取 `topology_hash` 触发缓存失效；M4/M5 读取期望比例与启动时刻 |
-| `breaker_states` | `layer_id` | `state`, `fallback_variant`, `reason_code`, `srm_p_value`, `uplift_delta`, `version`, `tripped_at` | M6 乐观锁写回 `OPEN/HALF_OPEN/CLOSED`；M2/M3 实时感知 `version` 与 `OPEN` 状态并切回对照组 |
+| `breaker_states` | `layer_id` | `state`, `fallback_variant`, `reason_code`, `srm_p_value`, `uplift_delta`, `version`, `tripped_at`, `half_open_at`, `probe_ratio`, `probe_start_ts`, `probe_end_ts` | M6 乐观锁写回 `OPEN/HALF_OPEN/CLOSED`；`tripped_at + breaker_cooldown_seconds` 前禁止进入半开；`probe_ratio`/`probe_start_ts`/`probe_end_ts` 描述半开试探桶与观测窗；M2/M3 实时感知 `version` 与 `OPEN` 状态并切回对照组 |
 | `targeting_rules` | `rule_id` | `layer_id`, `rule_type`, `priority`, `target_variant`, `match_field`, `match_values_json`, `window_start_ts`, `window_end_ts` | M3 按显式优先级和半开区间 `[window_start_ts, window_end_ts)` 裁决 |
 | `redemption_events` | `event_id` | `layer_id`, `experiment_id`, `user_id`, `variant_id`, `event_ts`, `impression_ts`, `redeemed`, `gmv_cents`, `slot_position`, `propensity` | M4 读取 `event_ts >= start_ts` 校验 SRM；M5 按 `event_ts < start_ts` 严切 PIT 协变量并计算 SNIPS |
-| `assignment_receipts` | `receipt_id` | `request_id`, `user_id`, `layer_id`, `variant_id`, `bucket_id`, `topology_version`, `breaker_state`, `breaker_version`, `forced_control_fallback` | M3 落盘分流凭证；M7 对账检查是否存在熔断后未回切对照组的违规回执 |
+| `assignment_receipts` | `receipt_id` | `request_id`, `user_id`, `layer_id`, `variant_id`, `bucket_id`, `topology_version`, `breaker_state`, `breaker_version`, `forced_control_fallback`, `probe_traffic` | M3 落盘分流凭证；`probe_traffic=1` 表示半开试探桶流量（唯一允许在半开期进入实验组）；M7 对账检查熔断后未回切对照组及半开非试探流量泄漏 |
 | `verdict_ledgers` | `verdict_id` | `layer_id`, `topology_version`, `breaker_version`, `decision`, `srm_status`, `cuped_uplift`, `ips_uplift`, `reconciliation_ok`, `payload_json` | M7 持久化可复核裁决单与 SHA-256 `audit_checksum` |
 
 ## 2. 关键算法公式约定
@@ -35,9 +35,9 @@
 | `POST` | `/api/assign` | 对餐饮推荐流量请求执行分流裁决并记录回执 | `400` 未知层或参数缺失 |
 | `POST` | `/api/events` | 批量写入带时间戳与展位倾向的曝光核销日志 | `400` 参数错误 |
 | `POST` | `/api/evaluate` | 执行 SRM 卡方检验与 PIT CUPED/IPS 收益评估 | `400` 未知层 |
-| `GET` | `/api/breaker/<layer_id>` | 查询指定层的实时熔断状态快照 | — |
-| `POST` | `/api/breaker/transition` | 带乐观锁版本号执行人工熔断/半开探针/恢复 | `400` 非法状态跃迁 / `409` 乐观锁冲突 |
-| `POST` | `/api/verdict` | 触发熔断护栏执行、探针核验并签发对账裁决单 | `400` 未知层 |
+| `GET` | `/api/breaker/<layer_id>` | 查询指定层的实时熔断状态快照与半开试探配置 | — |
+| `POST` | `/api/breaker/transition` | 带乐观锁版本号执行人工熔断/半开探针/恢复；冷却未满的半开跃迁返回 `400` | `400` 非法状态跃迁 / `409` 乐观锁冲突 |
+| `POST` | `/api/verdict` | 触发熔断护栏执行、半开试探核验并签发对账裁决单；`request_half_open_probe` 请求冷却期满后进入半开 | `400` 未知层 |
 | `GET` | `/api/verdicts` | 按层查询已持久化的可复核裁决单列表 | — |
 
 ## 4. CLI 子命令
@@ -46,5 +46,15 @@
 - `python3 -m coupon_ab_breaker.cli degraded`：加载零转化、空曝光分片、规则冲突与半开边界数据验证安全退化。
 - `python3 -m coupon_ab_breaker.cli assign --layer <id> --user <uid> [--db <path>] [--seed-scenario <json>]`
 - `python3 -m coupon_ab_breaker.cli evaluate --layer <id> [--db <path>]`
-- `python3 -m coupon_ab_breaker.cli trip-breaker --layer <id> --state OPEN --expected-version <v> [--db <path>]`
-- `python3 -m coupon_ab_breaker.cli verdict --layer <id> [--db <path>]`
+- `python3 -m coupon_ab_breaker.cli trip-breaker --layer <id> --state OPEN|HALF_OPEN|CLOSED --expected-version <v> [--now-ts <epoch>] [--db <path>]`
+- `python3 -m coupon_ab_breaker.cli verdict --layer <id> [--request-half-open-probe] [--now-ts <epoch>] [--db <path>]`
+
+## 5. 熔断半开试探生命周期
+
+1. **OPEN 不放全量**：任何熔断后流量都切回 `fallback_variant`（默认 `control`），绝不因熔断状态而放行全量实验流量。
+2. **冷却门禁**：`tripped_at + breaker_cooldown_seconds` 未满前，人工或自动进入 `HALF_OPEN` 一律被拒绝（CLI 返回非零并输出 `ILLEGAL_BREAKER_TRANSITION`，HTTP 返回 400），继续按对照组回落。
+3. **半开试探桶**：冷却期满进入 `HALF_OPEN` 时写入 `probe_ratio`（默认 `0.05`）和观测窗 `[probe_start_ts, probe_end_ts)`；仅该确定性试探桶内用户可进入实验组，其余流量仍走对照组。BLACKLIST/MUTEX_DOMAIN 强干预规则在半开期仍然生效。
+4. **半开评估只用试探期样本**：`HALF_OPEN` 下的 SRM 与 CUPED/IPS 仅取 `event_ts ∈ [probe_start_ts, probe_end_ts)` 的试探期事件，熔断前已退化旧数据不参与判定。
+5. **样本不足保持半开**：试探样本数小于 `breaker_min_probe_sample`（默认 `30`）时保持 `HALF_OPEN` 并输出 `HALF_OPEN_PROBE_INSUFFICIENT_SAMPLE`；观测窗到期仍样本不足则前滚新观测窗继续收集。
+6. **试探失败恢复熔断**：试探期内再次出现 SRM 失真或核销/IPS 退化时立即回到 `OPEN`（`HALF_OPEN_PROBE_FAILED`），清空试探窗。
+7. **验收口径**：以裁决单 `breaker_state`（`CLOSED/OPEN/HALF_OPEN`）与分流回执中的 `breaker_state`、`breaker_version`、`forced_control_fallback`、`probe_traffic` 对账。

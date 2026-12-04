@@ -49,6 +49,7 @@ def reconcile_layer_state(
     latest_count = 0
     stale_count = 0
     open_violations = 0
+    half_open_probe_receipts = 0
 
     for rcpt in receipt_list:
         rcpt_topo_v = int(rcpt.get("topology_version", 0))
@@ -57,18 +58,41 @@ def reconcile_layer_state(
         rcpt_brk_s = str(rcpt.get("breaker_state", "CLOSED"))
         rcpt_var = str(rcpt.get("variant_id", ""))
         rcpt_fallback = bool(rcpt.get("forced_control_fallback", False))
+        rcpt_probe = bool(rcpt.get("probe_traffic", False))
 
         if rcpt_topo_v == layer.version and rcpt_topo_h == layer.topology_hash:
             latest_count += 1
         else:
             stale_count += 1
 
-        if breaker.state == "OPEN" and rcpt_brk_v >= breaker.version:
+        if breaker.state == "OPEN" and rcpt_brk_v >= breaker.version and rcpt_brk_s != "HALF_OPEN":
             if rcpt_var != breaker.fallback_variant or not rcpt_fallback:
                 open_violations += 1
                 findings.append(
                     f"breaker propagation violation on receipt {rcpt.get('receipt_id')}: "
                     f"expected fallback={breaker.fallback_variant}, got variant={rcpt_var}"
+                )
+        elif breaker.state == "OPEN" and rcpt_brk_v >= breaker.version and rcpt_brk_s == "HALF_OPEN":
+            # A probe receipt recorded while the layer was HALF_OPEN is audited as a
+            # historical probe receipt, not an OPEN violation.
+            half_open_probe_receipts += 1 if rcpt_probe else 0
+        elif breaker.state == "HALF_OPEN" and rcpt_brk_v >= breaker.version:
+            # HALF_OPEN may release only the small probe bucket onto treatment; every
+            # other receipt must stay on the control fallback.
+            if rcpt_probe:
+                if rcpt_fallback:
+                    open_violations += 1
+                    findings.append(
+                        f"probe receipt {rcpt.get('receipt_id')} was force-fallen-back to control"
+                    )
+                else:
+                    half_open_probe_receipts += 1
+            elif rcpt_var != breaker.fallback_variant or not rcpt_fallback:
+                open_violations += 1
+                findings.append(
+                    f"half-open leakage on receipt {rcpt.get('receipt_id')}: "
+                    f"non-probe traffic routed to {rcpt_var} instead of "
+                    f"{breaker.fallback_variant}"
                 )
         elif rcpt_brk_s == "OPEN" and rcpt_var != breaker.fallback_variant:
             open_violations += 1
@@ -92,6 +116,7 @@ def reconcile_layer_state(
         breaker_propagation_ok=breaker_propagation_ok,
         reconciliation_ok=reconciliation_ok,
         findings=tuple(findings),
+        half_open_probe_receipt_count=half_open_probe_receipts,
     )
 
 
@@ -103,6 +128,7 @@ def synthesize_verdict(
     srm_report: SRMReport,
     cuped_report: CupedEstimateReport,
     reconciliation: ReconciliationAudit,
+    probe_sample_count: int | None = None,
 ) -> ExperimentVerdict:
     """Combine SRM, CUPED/IPS, breaker state, and reconciliation into an auditable verdict."""
     if not reconciliation.reconciliation_ok:
@@ -116,6 +142,15 @@ def synthesize_verdict(
         summary = (
             f"Traffic routed back to {breaker.fallback_variant} due to {breaker.reason_code} "
             f"(SRM={srm_report.status_code}, p={srm_report.p_value:.6g})"
+        )
+    elif breaker.state == "HALF_OPEN":
+        decision = "HALF_OPEN_PROBE_PENDING"
+        sample_text = "unknown" if probe_sample_count is None else str(probe_sample_count)
+        summary = (
+            f"Circuit HALF_OPEN with a limited probe share; insufficient fresh probe "
+            f"samples to restore CLOSED (probe_sample={sample_text}, "
+            f"srm={srm_report.status_code}, cuped={cuped_report.cuped_status}). "
+            f"Remaining traffic stays on {breaker.fallback_variant}."
         )
     elif srm_report.status_code in {"EMPTY_TRAFFIC", "INSUFFICIENT_SAMPLE"} or (
         cuped_report.cuped_status == "EMPTY_VARIANT_GROUP"

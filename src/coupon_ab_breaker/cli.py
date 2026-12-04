@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from coupon_ab_breaker.breaker_controller import BreakerControllerService
-from coupon_ab_breaker.core.exp_store import ExperimentStore, load_policy
+from coupon_ab_breaker.core.exp_store import ExperimentStore, OptimisticLockError, load_policy
 from coupon_ab_breaker.cuped_estimator import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict import ExpVerdictService
 from coupon_ab_breaker.layer_topology import LayerTopologyService
@@ -190,11 +190,28 @@ def build_parser() -> argparse.ArgumentParser:
     trip_p.add_argument("--expected-version", type=int, required=True)
     trip_p.add_argument("--reason", default="MANUAL_OPS_TRIP")
     trip_p.add_argument("--detail", default="manual circuit breaker state change")
+    trip_p.add_argument(
+        "--now-ts",
+        type=int,
+        default=None,
+        help="Override current epoch seconds (used to verify cooldown-gated HALF_OPEN entry)",
+    )
 
     verdict_p = sub.add_parser("verdict", help="Run end-to-end evaluation and issue verdict ledger")
     verdict_p.add_argument("--layer", required=True, help="Target layer_id")
     verdict_p.add_argument("--seed-scenario", default="", help="Optional scenario JSON to preload")
     verdict_p.add_argument("--no-enforce", action="store_true")
+    verdict_p.add_argument(
+        "--request-half-open-probe",
+        action="store_true",
+        help="After cooldown, enter HALF_OPEN with only the probe share (never full traffic)",
+    )
+    verdict_p.add_argument(
+        "--now-ts",
+        type=int,
+        default=None,
+        help="Override evaluation epoch seconds for cooldown/probe-window checks",
+    )
 
     return parser
 
@@ -244,13 +261,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "trip-breaker":
             breaker_svc = BreakerControllerService(store, policy)
-            decision = breaker_svc.manual_transition(
-                layer_id=args.layer,
-                target_state=args.state,
-                reason_code=args.reason,
-                reason_detail=args.detail,
-                expected_version=args.expected_version,
-            )
+            try:
+                decision = breaker_svc.manual_transition(
+                    layer_id=args.layer,
+                    target_state=args.state,
+                    reason_code=args.reason,
+                    reason_detail=args.detail,
+                    expected_version=args.expected_version,
+                    now_ts=args.now_ts,
+                )
+            except (ValueError, OptimisticLockError) as exc:
+                print(
+                    json.dumps(
+                        {"error": str(exc), "code": "ILLEGAL_BREAKER_TRANSITION"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 2
             print(json.dumps(decision.to_dict(), ensure_ascii=False, indent=2))
             return 0
 
@@ -259,6 +287,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             verdict = verdict_svc.evaluate_and_issue_verdict(
                 layer_id=args.layer,
                 auto_enforce_breaker=not args.no_enforce,
+                now_ts=args.now_ts,
+                request_half_open_probe=args.request_half_open_probe,
             )
             print(json.dumps(verdict.to_dict(), ensure_ascii=False, indent=2))
             return 0

@@ -42,6 +42,24 @@ def compute_sha256_bucket(user_id: str, layer_id: str, salt: str, total_buckets:
     return numeric % total_buckets
 
 
+def compute_probe_selection(user_id: str, layer_id: str, salt: str, probe_ratio: float) -> bool:
+    """Decide whether a user belongs to the small deterministic HALF_OPEN probe bucket.
+
+    The probe salt is derived from the layer salt so a probe selection is stable for a
+    given (layer, half-open window) yet uniformly scattered across all experiment arms.
+    """
+    ratio = min(1.0, max(0.0, float(probe_ratio)))
+    if ratio <= 0.0:
+        return False
+    if ratio >= 1.0:
+        return True
+    material = f"{layer_id}|{salt}|probe|{user_id}".encode("utf-8")
+    numeric = int.from_bytes(hashlib.sha256(material).digest()[:8], byteorder="big", signed=False)
+    resolution = 1_000_000
+    threshold = int(round(ratio * resolution))
+    return (numeric % resolution) < threshold
+
+
 def locate_allocation(layer: LayerDefinition, bucket_id: int) -> BucketAllocation:
     """Locate the unique bucket allocation containing bucket_id."""
     for alloc in layer.allocations:
@@ -113,6 +131,7 @@ class VersionedRouteCache:
                     forced_control_fallback=cached.forced_control_fallback,
                     cache_hit=True,
                     reason_code=cached.reason_code,
+                    probe_traffic=cached.probe_traffic,
                 )
             del self._entries[(layer_id, user_id)]
             self._invalidations += 1

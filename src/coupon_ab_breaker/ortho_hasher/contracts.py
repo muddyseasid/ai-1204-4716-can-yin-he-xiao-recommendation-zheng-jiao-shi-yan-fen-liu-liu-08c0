@@ -22,6 +22,7 @@ class HashRouteDecision:
     forced_control_fallback: bool
     cache_hit: bool
     reason_code: str
+    probe_traffic: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +38,7 @@ class HashRouteDecision:
             "forced_control_fallback": self.forced_control_fallback,
             "cache_hit": self.cache_hit,
             "reason_code": self.reason_code,
+            "probe_traffic": self.probe_traffic,
         }
 
 

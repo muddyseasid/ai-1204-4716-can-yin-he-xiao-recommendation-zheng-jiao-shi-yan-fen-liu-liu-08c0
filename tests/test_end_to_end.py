@@ -252,6 +252,38 @@ class TestEndToEnd(unittest.TestCase):
             st_brk, brk_res = dispatch_request(container, "GET", "/api/breaker/layer_api_pipe")
             self.assertEqual(st_brk, 200)
             self.assertEqual(brk_res["breaker"]["state"], "OPEN")
+            self.assertIn("probe_config", brk_res)
+
+            trip_at = brk_res["breaker"]["tripped_at"].replace("Z", "+00:00")
+            from datetime import datetime, timezone
+
+            trip_epoch = int(datetime.fromisoformat(trip_at).timestamp())
+            early_probe = {
+                "layer_id": "layer_api_pipe",
+                "target_state": "HALF_OPEN",
+                "expected_version": brk_res["breaker"]["version"],
+                "now_ts": trip_epoch + 30,
+            }
+            st_early, err = dispatch_request(
+                container,
+                "POST",
+                "/api/breaker/transition",
+                json.dumps(early_probe).encode("utf-8"),
+            )
+            self.assertEqual(st_early, 400)
+            self.assertEqual(err["code"], "INVALID_REQUEST")
+            self.assertIn("cooldown", err["error"])
+
+            late_probe = dict(early_probe, now_ts=trip_epoch + 1801)
+            st_late, late_body = dispatch_request(
+                container,
+                "POST",
+                "/api/breaker/transition",
+                json.dumps(late_probe).encode("utf-8"),
+            )
+            self.assertEqual(st_late, 200)
+            self.assertEqual(late_body["transition"]["new_state"], "HALF_OPEN")
+            self.assertLess(late_body["transition"]["snapshot"]["probe_ratio"], 0.2)
         finally:
             container.close()
 
@@ -283,6 +315,7 @@ class TestEndToEnd(unittest.TestCase):
                         "--layer", "layer_rank_coupon",
                         "--state", "OPEN",
                         "--expected-version", "1",
+                        "--now-ts", "1735693200",
                     ]
                 )
             self.assertEqual(c2, 0)
@@ -302,6 +335,90 @@ class TestEndToEnd(unittest.TestCase):
             r3 = json.loads(out3.getvalue())
             self.assertEqual(r3["variant_id"], "control")
             self.assertTrue(r3["forced_control_fallback"])
+
+            # Cooldown not elapsed: manual HALF_OPEN must be refused.
+            out4 = io.StringIO()
+            with redirect_stdout(out4):
+                c4 = cli_main(
+                    [
+                        "--db", db_path, "trip-breaker",
+                        "--layer", "layer_rank_coupon",
+                        "--state", "HALF_OPEN",
+                        "--expected-version", "2",
+                        "--now-ts", "1735693205",
+                    ]
+                )
+            self.assertNotEqual(c4, 0)
+
+    def test_cli_half_open_probe_releases_only_probe_share_after_cooldown(self) -> None:
+        sample_path = Path(__file__).resolve().parents[1] / "sample_data" / "baseline_ortho_exp.json"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "half_open.sqlite3")
+
+            c_assign = io.StringIO()
+            with redirect_stdout(c_assign):
+                cli_main(
+                    [
+                        "--db", db_path, "assign",
+                        "--layer", "layer_rank_coupon",
+                        "--user", "qa_auditor_01",
+                        "--seed-scenario", str(sample_path),
+                    ]
+                )
+
+            trip_out = io.StringIO()
+            with redirect_stdout(trip_out):
+                cli_main(
+                    [
+                        "--db", db_path, "trip-breaker",
+                        "--layer", "layer_rank_coupon",
+                        "--state", "OPEN",
+                        "--expected-version", "1",
+                        "--now-ts", "1735693200",
+                    ]
+                )
+            trip = json.loads(trip_out.getvalue())
+            self.assertEqual(trip["new_state"], "OPEN")
+            cool = 1800
+            probe_ts = 1735693200 + cool + 1
+
+            half = io.StringIO()
+            with redirect_stdout(half):
+                c_half = cli_main(
+                    [
+                        "--db", db_path, "trip-breaker",
+                        "--layer", "layer_rank_coupon",
+                        "--state", "HALF_OPEN",
+                        "--expected-version", "2",
+                        "--now-ts", str(probe_ts),
+                    ]
+                )
+            self.assertEqual(c_half, 0)
+            half_res = json.loads(half.getvalue())
+            self.assertEqual(half_res["new_state"], "HALF_OPEN")
+            self.assertLess(half_res["snapshot"]["probe_ratio"], 0.2)
+
+            # Probe bucket users may receive treatment; everyone else stays on control.
+            probe_variants = []
+            for i in range(200):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    cli_main(
+                        [
+                            "--db", db_path, "assign",
+                            "--layer", "layer_rank_coupon",
+                            "--user", f"probe_shop_{i:03d}",
+                            "--ts", str(probe_ts + 10),
+                        ]
+                    )
+                probe_variants.append(json.loads(out.getvalue()))
+            treatment_seen = [r for r in probe_variants if r["variant_id"] != "control"]
+            control_seen = [r for r in probe_variants if r["variant_id"] == "control"]
+            self.assertGreater(len(treatment_seen), 0)
+            self.assertGreater(len(control_seen), 0)
+            for r in probe_variants:
+                if r["variant_id"] != "control":
+                    self.assertEqual(r["reason_code"], "HALF_OPEN_PROBE_BUCKET")
 
 
 if __name__ == "__main__":

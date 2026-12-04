@@ -20,6 +20,9 @@ DEFAULT_POLICY: dict[str, Any] = {
     "max_ips_weight": 20.0,
     "default_attribution_window_seconds": 86400,
     "breaker_cooldown_seconds": 1800,
+    "breaker_probe_ratio": 0.05,
+    "breaker_probe_window_seconds": 900,
+    "breaker_min_probe_sample": 30,
     "default_control_variant": "control",
     "rule_priority_order": {
         "BLACKLIST": 100,
@@ -48,6 +51,28 @@ class OptimisticLockError(ValueError):
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_to_timestamp(value: str) -> int | None:
+    """Parse an ISO-8601 timestamp written by utc_now_iso / SQLite into epoch seconds."""
+    if not value:
+        return None
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def timestamp_to_iso(ts: int) -> str:
+    return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def load_policy(policy_path: str | Path | None = None) -> dict[str, Any]:
@@ -138,7 +163,11 @@ class ExperimentStore:
                     uplift_delta REAL,
                     version INTEGER NOT NULL,
                     tripped_at TEXT,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    half_open_at TEXT,
+                    probe_ratio REAL,
+                    probe_start_ts INTEGER,
+                    probe_end_ts INTEGER
                 );
 
                 CREATE TABLE IF NOT EXISTS targeting_rules (
@@ -188,7 +217,8 @@ class ExperimentStore:
                     forced_control_fallback INTEGER NOT NULL,
                     matched_rule_id TEXT,
                     reason_code TEXT NOT NULL,
-                    assigned_at TEXT NOT NULL
+                    assigned_at TEXT NOT NULL,
+                    probe_traffic INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_receipts_layer
@@ -211,7 +241,33 @@ class ExperimentStore:
                 );
                 """
             )
+            self._migrate_breaker_columns()
             self._conn.commit()
+
+    def _migrate_breaker_columns(self) -> None:
+        """Add lifecycle columns to pre-existing WAL databases without data loss."""
+        breaker_existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(breaker_states)").fetchall()
+        }
+        for column, ddl in (
+            ("half_open_at", "TEXT"),
+            ("probe_ratio", "REAL"),
+            ("probe_start_ts", "INTEGER"),
+            ("probe_end_ts", "INTEGER"),
+        ):
+            if column not in breaker_existing:
+                self._conn.execute(
+                    f"ALTER TABLE breaker_states ADD COLUMN {column} {ddl}"
+                )
+        receipt_existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(assignment_receipts)").fetchall()
+        }
+        if "probe_traffic" not in receipt_existing:
+            self._conn.execute(
+                "ALTER TABLE assignment_receipts ADD COLUMN probe_traffic INTEGER NOT NULL DEFAULT 0"
+            )
 
     @property
     def db_path(self) -> str:
@@ -351,6 +407,10 @@ class ExperimentStore:
                     "version": 0,
                     "tripped_at": None,
                     "updated_at": utc_now_iso(),
+                    "half_open_at": None,
+                    "probe_ratio": None,
+                    "probe_start_ts": None,
+                    "probe_end_ts": None,
                 }
             return {
                 "layer_id": row["layer_id"],
@@ -363,6 +423,10 @@ class ExperimentStore:
                 "version": int(row["version"]),
                 "tripped_at": row["tripped_at"],
                 "updated_at": row["updated_at"],
+                "half_open_at": row["half_open_at"],
+                "probe_ratio": None if row["probe_ratio"] is None else float(row["probe_ratio"]),
+                "probe_start_ts": None if row["probe_start_ts"] is None else int(row["probe_start_ts"]),
+                "probe_end_ts": None if row["probe_end_ts"] is None else int(row["probe_end_ts"]),
             }
 
     def save_breaker_state(
@@ -376,11 +440,17 @@ class ExperimentStore:
         srm_p_value: float | None,
         uplift_delta: float | None,
         expected_version: int,
+        half_open_at: str | None = None,
+        probe_ratio: float | None = None,
+        probe_start_ts: int | None = None,
+        probe_end_ts: int | None = None,
+        now_iso: str | None = None,
     ) -> dict[str, Any]:
-        now = utc_now_iso()
+        now = now_iso or utc_now_iso()
         with self._lock:
             existing = self._conn.execute(
-                "SELECT version, tripped_at FROM breaker_states WHERE layer_id = ?",
+                "SELECT version, tripped_at, half_open_at, probe_ratio, "
+                "probe_start_ts, probe_end_ts FROM breaker_states WHERE layer_id = ?",
                 (layer_id,),
             ).fetchone()
             if existing is None:
@@ -388,20 +458,55 @@ class ExperimentStore:
                     raise OptimisticLockError("breaker", layer_id, expected_version, 0)
                 new_version = 1
                 prev_tripped_at = None
+                prev_half_open_at = None
+                prev_probe_ratio = None
+                prev_probe_start_ts = None
+                prev_probe_end_ts = None
             else:
                 current_version = int(existing["version"])
                 if expected_version != current_version:
                     raise OptimisticLockError("breaker", layer_id, expected_version, current_version)
                 new_version = current_version + 1
                 prev_tripped_at = existing["tripped_at"]
+                prev_half_open_at = existing["half_open_at"]
+                prev_probe_ratio = existing["probe_ratio"]
+                prev_probe_start_ts = existing["probe_start_ts"]
+                prev_probe_end_ts = existing["probe_end_ts"]
 
             tripped_at = now if state == "OPEN" else prev_tripped_at
+            if state == "OPEN":
+                # A trip aborts any in-flight probe window so stale probes never pass later.
+                resolved_half_open_at = None
+                resolved_probe_ratio = None
+                resolved_probe_start_ts = None
+                resolved_probe_end_ts = None
+            elif state == "HALF_OPEN":
+                resolved_half_open_at = half_open_at or now
+                resolved_probe_ratio = probe_ratio if probe_ratio is not None else prev_probe_ratio
+                resolved_probe_start_ts = (
+                    probe_start_ts if probe_start_ts is not None else prev_probe_start_ts
+                )
+                resolved_probe_end_ts = (
+                    probe_end_ts if probe_end_ts is not None else prev_probe_end_ts
+                )
+            elif state == "CLOSED":
+                resolved_half_open_at = None
+                resolved_probe_ratio = None
+                resolved_probe_start_ts = None
+                resolved_probe_end_ts = None
+            else:
+                resolved_half_open_at = prev_half_open_at
+                resolved_probe_ratio = prev_probe_ratio
+                resolved_probe_start_ts = prev_probe_start_ts
+                resolved_probe_end_ts = prev_probe_end_ts
+
             self._conn.execute(
                 """
                 INSERT INTO breaker_states (
                     layer_id, state, fallback_variant, reason_code, reason_detail,
-                    srm_p_value, uplift_delta, version, tripped_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    srm_p_value, uplift_delta, version, tripped_at, updated_at,
+                    half_open_at, probe_ratio, probe_start_ts, probe_end_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(layer_id) DO UPDATE SET
                     state = excluded.state,
                     fallback_variant = excluded.fallback_variant,
@@ -411,7 +516,11 @@ class ExperimentStore:
                     uplift_delta = excluded.uplift_delta,
                     version = excluded.version,
                     tripped_at = excluded.tripped_at,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    half_open_at = excluded.half_open_at,
+                    probe_ratio = excluded.probe_ratio,
+                    probe_start_ts = excluded.probe_start_ts,
+                    probe_end_ts = excluded.probe_end_ts
                 """,
                 (
                     layer_id,
@@ -424,6 +533,10 @@ class ExperimentStore:
                     new_version,
                     tripped_at,
                     now,
+                    resolved_half_open_at,
+                    resolved_probe_ratio,
+                    resolved_probe_start_ts,
+                    resolved_probe_end_ts,
                 ),
             )
             self._conn.commit()
@@ -580,8 +693,8 @@ class ExperimentStore:
                     receipt_id, request_id, user_id, layer_id, experiment_id,
                     variant_id, bucket_id, topology_version, topology_hash,
                     breaker_state, breaker_version, forced_control_fallback,
-                    matched_rule_id, reason_code, assigned_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    matched_rule_id, reason_code, assigned_at, probe_traffic
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(receipt["receipt_id"]),
@@ -599,6 +712,7 @@ class ExperimentStore:
                     receipt.get("matched_rule_id"),
                     str(receipt["reason_code"]),
                     str(receipt.get("assigned_at", utc_now_iso())),
+                    1 if receipt.get("probe_traffic") else 0,
                 ),
             )
             self._conn.commit()
@@ -631,6 +745,7 @@ class ExperimentStore:
                     "matched_rule_id": r["matched_rule_id"],
                     "reason_code": r["reason_code"],
                     "assigned_at": r["assigned_at"],
+                    "probe_traffic": bool(r["probe_traffic"]),
                 }
                 for r in rows
             ]

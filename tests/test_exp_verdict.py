@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from coupon_ab_breaker.core.exp_store import ExperimentStore
+from coupon_ab_breaker.core.exp_store import ExperimentStore, iso_to_timestamp
 from coupon_ab_breaker.cuped_estimator import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict import ExpVerdictService
 from coupon_ab_breaker.layer_topology import (
@@ -176,6 +176,289 @@ class TestExpVerdict(unittest.TestCase):
     def test_unknown_layer_raises_key_error_on_verdict(self) -> None:
         with self.assertRaises(KeyError):
             self.verdict_svc.evaluate_and_issue_verdict(layer_id="missing_layer")
+
+    def _open_verdict(self) -> object:
+        events = []
+        for i in range(1, 161):
+            var = "control" if i <= 125 else "treatment_v"
+            events.append(
+                {
+                    "event_id": f"ho_e_{i}",
+                    "layer_id": "layer_verdict",
+                    "experiment_id": "exp_v",
+                    "user_id": f"ho_u_{i}",
+                    "variant_id": var,
+                    "event_ts": self.start_ts + 500 + i,
+                    "redeemed": (i % 3 == 0),
+                    "gmv_cents": 1500.0 if (i % 3 == 0) else 0.0,
+                    "slot_position": 1,
+                    "propensity": 0.8,
+                    "phase": "exp",
+                }
+            )
+        self.cuped.ingest_events(events)
+        return self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            probe_user_ids=[f"post_trip_{i}" for i in range(15)],
+        )
+
+    def test_half_open_not_entered_before_cooldown_remains_open(self) -> None:
+        verdict = self._open_verdict()
+        self.assertEqual(verdict.breaker_state, "OPEN")
+        trip_ts = iso_to_timestamp(verdict.to_dict()["reconciliation"] and "2024-12-31T00:00:00Z")
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        probed = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=iso_to_timestamp(snap.tripped_at) + 60,
+        )
+        self.assertEqual(probed.breaker_state, "OPEN")
+        self.assertEqual(probed.decision, "CIRCUIT_TRIPPED_FALLBACK")
+        self.assertIsNone(self.verdict_svc._breaker.get_snapshot("layer_verdict").probe_start_ts)
+
+    def test_half_open_entered_after_cooldown_and_insufficient_probe_holds(self) -> None:
+        verdict = self._open_verdict()
+        self.assertEqual(verdict.breaker_state, "OPEN")
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        cool = self.verdict_svc._breaker.probe_config()["cooldown_seconds"]
+        started = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=iso_to_timestamp(snap.tripped_at) + cool + 1,
+        )
+        self.assertEqual(started.breaker_state, "HALF_OPEN")
+        self.assertEqual(started.decision, "HALF_OPEN_PROBE_PENDING")
+        held = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            now_ts=iso_to_timestamp(snap.tripped_at) + cool + 200,
+        )
+        self.assertEqual(held.breaker_state, "HALF_OPEN")
+        self.assertEqual(held.decision, "HALF_OPEN_PROBE_PENDING")
+        self.assertEqual(held.srm_status, "EMPTY_TRAFFIC")
+
+    def test_half_open_probe_srm_ignores_forced_control_skew(self) -> None:
+        """Forced-control traffic outside the probe bucket must not false-trip probe SRM."""
+        from coupon_ab_breaker.ortho_hasher.hash_router import compute_probe_selection
+
+        self._open_verdict()
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        cool = self.verdict_svc._breaker.probe_config()["cooldown_seconds"]
+        probe_start = iso_to_timestamp(snap.tripped_at) + cool + 1
+        self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=probe_start,
+        )
+        probe_end = self.verdict_svc._breaker.get_snapshot("layer_verdict").probe_end_ts
+        # Balanced healthy probe users (both arms) inside the probe bucket.
+        probe_ids = [
+            f"skew_probe_{i}"
+            for i in range(4000)
+            if compute_probe_selection(
+                f"skew_probe_{i}", "layer_verdict", "salt_verdict_01", 0.05
+            )
+        ][:260]
+        probe_events = []
+        for idx, uid in enumerate(probe_ids):
+            var = "control" if idx < len(probe_ids) // 2 else "treatment_v"
+            probe_events.append(
+                {
+                    "event_id": f"skew_probe_evt_{idx}",
+                    "layer_id": "layer_verdict",
+                    "experiment_id": "exp_v",
+                    "user_id": uid,
+                    "variant_id": var,
+                    "event_ts": probe_start + 10 + idx,
+                    "redeemed": (idx % 2 == 0),
+                    "gmv_cents": 1000.0 if (idx % 2 == 0) else 0.0,
+                    "slot_position": 1,
+                    "propensity": 0.8,
+                    "phase": "exp",
+                }
+            )
+        self.cuped.ingest_events(probe_events)
+        # Heavy forced-control traffic from users outside the probe bucket.
+        skew = [
+            {
+                "event_id": f"skew_evt_{i}",
+                "layer_id": "layer_verdict",
+                "experiment_id": "exp_v",
+                "user_id": f"skew_forced_control_{i}",
+                "variant_id": "control",
+                "event_ts": probe_start + 10 + i,
+                "redeemed": False,
+                "gmv_cents": 0.0,
+                "slot_position": 1,
+                "propensity": 0.8,
+                "phase": "exp",
+            }
+            for i in range(600)
+            if not compute_probe_selection(
+                f"skew_forced_control_{i}", "layer_verdict", "salt_verdict_01", 0.05
+            )
+        ]
+        self.cuped.ingest_events(skew)
+        held = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            now_ts=probe_start + 400,
+        )
+        # The skewed forced-control traffic is excluded from probe scoring, so a balanced
+        # healthy probe batch restores CLOSED rather than false-tripping SRM.
+        self.assertEqual(held.breaker_state, "CLOSED")
+        self.assertNotEqual(held.srm_status, "SRM_DETECTED")
+
+    def test_half_open_probe_uses_only_probe_window_samples(self) -> None:
+        """Pre-trip degraded history must not be reused to close the circuit."""
+        self._open_verdict()
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        cool = self.verdict_svc._breaker.probe_config()["cooldown_seconds"]
+        probe_start = iso_to_timestamp(snap.tripped_at) + cool + 1
+        started = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=probe_start,
+        )
+        self.assertEqual(started.breaker_state, "HALF_OPEN")
+        probe_end = started.to_dict() and self.verdict_svc._breaker.get_snapshot(
+            "layer_verdict"
+        ).probe_end_ts
+
+        # Inject a healthy probe-window batch from users that are actually in the probe bucket.
+        from coupon_ab_breaker.ortho_hasher.hash_router import compute_probe_selection
+
+        probe_ids = [
+            f"probe_candidate_{i}"
+            for i in range(4000)
+            if compute_probe_selection(
+                f"probe_candidate_{i}", "layer_verdict", "salt_verdict_01", 0.05
+            )
+        ][:260]
+        batch = []
+        for idx, uid in enumerate(probe_ids):
+            var = "control" if idx < len(probe_ids) // 2 else "treatment_v"
+            redeemed = (idx % 2 == 0) if var == "control" else True
+            batch.append(
+                {
+                    "event_id": f"probe_evt_{idx}",
+                    "layer_id": "layer_verdict",
+                    "experiment_id": "exp_v",
+                    "user_id": uid,
+                    "variant_id": var,
+                    "event_ts": probe_start + 10 + idx,
+                    "redeemed": redeemed,
+                    "gmv_cents": 1200.0 if redeemed else 0.0,
+                    "slot_position": 1,
+                    "propensity": 0.8,
+                    "phase": "exp",
+                }
+            )
+        self.cuped.ingest_events(batch)
+        closed = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            now_ts=probe_end,
+        )
+        self.assertEqual(closed.breaker_state, "CLOSED")
+        self.assertGreater(closed.cuped_uplift, 0.0)
+        self.assertTrue(closed.reconciliation_ok)
+        self.assertEqual(closed.decision, "RELEASE_APPROVED")
+
+
+    def test_half_open_probe_failure_re_trips_open(self) -> None:
+        """A failing probe with enough samples must restore OPEN, never CLOSED."""
+        self._open_verdict()
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        cool = self.verdict_svc._breaker.probe_config()["cooldown_seconds"]
+        probe_start = iso_to_timestamp(snap.tripped_at) + cool + 1
+        self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=probe_start,
+        )
+        probe_end = self.verdict_svc._breaker.get_snapshot("layer_verdict").probe_end_ts
+        from coupon_ab_breaker.ortho_hasher.hash_router import compute_probe_selection
+
+        probe_ids = [
+            f"bad_probe_cand_{i}"
+            for i in range(4000)
+            if compute_probe_selection(
+                f"bad_probe_cand_{i}", "layer_verdict", "salt_verdict_01", 0.05
+            )
+        ][:260]
+        batch = []
+        for idx, uid in enumerate(probe_ids):
+            var = "control" if idx < 200 else "treatment_v"
+            batch.append(
+                {
+                    "event_id": f"bad_probe_{idx}",
+                    "layer_id": "layer_verdict",
+                    "experiment_id": "exp_v",
+                    "user_id": uid,
+                    "variant_id": var,
+                    "event_ts": probe_start + 10 + idx,
+                    "redeemed": (idx % 3 == 0),
+                    "gmv_cents": 1500.0 if (idx % 3 == 0) else 0.0,
+                    "slot_position": 1,
+                    "propensity": 0.8,
+                    "phase": "exp",
+                }
+            )
+        self.cuped.ingest_events(batch)
+        failed = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            now_ts=probe_end,
+        )
+        self.assertEqual(failed.breaker_state, "OPEN")
+        self.assertEqual(failed.decision, "CIRCUIT_TRIPPED_FALLBACK")
+        self.assertIsNone(self.verdict_svc._breaker.get_snapshot("layer_verdict").probe_start_ts)
+
+
+    def test_half_open_probe_rolls_window_forward_when_samples_insufficient(self) -> None:
+        """Expired sample-starved probe must extend its window, not strand HALF_OPEN."""
+        self._open_verdict()
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        cool = self.verdict_svc._breaker.probe_config()["cooldown_seconds"]
+        probe_start = iso_to_timestamp(snap.tripped_at) + cool + 1
+        started = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=probe_start,
+        )
+        self.assertEqual(started.breaker_state, "HALF_OPEN")
+        old_end = self.verdict_svc._breaker.get_snapshot("layer_verdict").probe_end_ts
+        later = old_end + 100
+        rolled = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            now_ts=later,
+        )
+        self.assertEqual(rolled.breaker_state, "HALF_OPEN")
+        self.assertEqual(rolled.decision, "HALF_OPEN_PROBE_PENDING")
+        new_snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        self.assertEqual(new_snap.probe_start_ts, later)
+        self.assertGreater(new_snap.probe_end_ts, old_end)
+
+    def test_half_open_probe_only_traffic_receipts_reconcile_without_violation(self) -> None:
+        """HALF_OPEN receipts split between probe (treatment) and control fallback must reconcile."""
+        self._open_verdict()
+        snap = self.verdict_svc._breaker.get_snapshot("layer_verdict")
+        cool = self.verdict_svc._breaker.probe_config()["cooldown_seconds"]
+        probe_start = iso_to_timestamp(snap.tripped_at) + cool + 1
+        self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            request_half_open_probe=True,
+            now_ts=probe_start,
+        )
+        probe_end = self.verdict_svc._breaker.get_snapshot("layer_verdict").probe_end_ts
+        self.assertIsNotNone(probe_end)
+        held = self.verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_verdict",
+            probe_user_ids=[f"half_traffic_{i}" for i in range(100)],
+            probe_ts=probe_start + 10,
+            now_ts=probe_start + 20,
+        )
+        self.assertEqual(held.breaker_state, "HALF_OPEN")
+        self.assertTrue(held.reconciliation_ok)
+        self.assertEqual(held.reconciliation.open_breaker_violations, 0)
+        self.assertGreaterEqual(held.reconciliation.half_open_probe_receipt_count, 0)
 
 
 if __name__ == "__main__":

@@ -211,6 +211,53 @@ class TestMutexArbiter(unittest.TestCase):
         self.assertTrue(after.forced_control_fallback)
         self.assertEqual(after.reason_code, "CIRCUIT_BREAKER_OPEN")
 
+    def test_half_open_keeps_non_probe_on_control_and_probe_keeps_natural_arm(self) -> None:
+        """HALF_OPEN: non-probe traffic is forced to control; probe traffic keeps its arm."""
+        base_ts = 1735689600
+        self.store.save_breaker_state(
+            layer_id="layer_coupon_rank",
+            state="HALF_OPEN",
+            fallback_variant="control",
+            reason_code="MANUAL_HALF_OPEN",
+            reason_detail="probe window",
+            srm_p_value=None,
+            uplift_delta=None,
+            expected_version=1,
+            half_open_at="2020-01-01T00:00:00Z",
+            probe_ratio=0.05,
+            probe_start_ts=base_ts,
+            probe_end_ts=base_ts + 3600,
+        )
+        from coupon_ab_breaker.ortho_hasher.hash_router import compute_probe_selection
+
+        probe_user = next(
+            f"ho_{i}"
+            for i in range(2000)
+            if compute_probe_selection(f"ho_{i}", "layer_coupon_rank", "salt_arbiter_01", 0.05)
+        )
+        non_probe_user = next(
+            f"ho_{i}"
+            for i in range(2000)
+            if not compute_probe_selection(
+                f"ho_{i}", "layer_coupon_rank", "salt_arbiter_01", 0.05
+            )
+        )
+        probe_rcpt = self.arbiter.assign_traffic(
+            TrafficContext("req_probe", probe_user, "layer_coupon_rank", base_ts + 10),
+            persist_receipt=False,
+        )
+        non_probe_rcpt = self.arbiter.assign_traffic(
+            TrafficContext("req_non_probe", non_probe_user, "layer_coupon_rank", base_ts + 10),
+            persist_receipt=False,
+        )
+        self.assertTrue(probe_rcpt.probe_traffic)
+        self.assertFalse(probe_rcpt.forced_control_fallback)
+        self.assertEqual(probe_rcpt.reason_code, "HALF_OPEN_PROBE_BUCKET")
+        self.assertFalse(non_probe_rcpt.probe_traffic)
+        self.assertTrue(non_probe_rcpt.forced_control_fallback)
+        self.assertEqual(non_probe_rcpt.variant_id, "control")
+        self.assertEqual(non_probe_rcpt.reason_code, "HALF_OPEN_CONTROL_FALLBACK")
+
     def test_expired_targeting_rule_falls_through_to_hash_routing(self) -> None:
         base_ts = 1735689600
         self.arbiter.register_rules(

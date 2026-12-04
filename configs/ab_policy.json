@@ -7,6 +7,9 @@
   "max_ips_weight": 20.0,
   "default_attribution_window_seconds": 86400,
   "breaker_cooldown_seconds": 1800,
+  "breaker_probe_ratio": 0.05,
+  "breaker_probe_window_seconds": 900,
+  "breaker_min_probe_sample": 30,
   "default_control_variant": "control",
   "rule_priority_order": {
     "BLACKLIST": 100,

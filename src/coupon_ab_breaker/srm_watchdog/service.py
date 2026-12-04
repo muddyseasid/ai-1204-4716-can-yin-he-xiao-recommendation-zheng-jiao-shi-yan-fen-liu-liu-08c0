@@ -45,8 +45,15 @@ class SRMWatchdogService:
         experiment_id: str | None = None,
         alpha: float | None = None,
         min_sample: int | None = None,
+        since_ts: int | None = None,
+        until_ts: int | None = None,
     ) -> SRMReport:
-        """Compute SRM directly from persisted experiment-phase redemption events."""
+        """Compute SRM directly from persisted experiment-phase redemption events.
+
+        ``since_ts`` / ``until_ts`` restrict the observed half-open window, allowing
+        HALF_OPEN probes to be scored on fresh probe traffic only. Experiment-phase
+        traffic always starts at ``layer.experiment_start_ts`` regardless of since_ts.
+        """
         row = self._store.get_layer(layer_id)
         if row is None:
             raise KeyError(f"unknown layer_id: {layer_id}")
@@ -55,10 +62,14 @@ class SRMWatchdogService:
             layer.allocations[0].experiment_id if layer.allocations else "unknown"
         )
         expected_ratios = layer.expected_ratios(target_exp)
+        lower = layer.experiment_start_ts
+        if since_ts is not None:
+            lower = max(lower, int(since_ts))
         events = self._store.list_redemption_events(
             layer_id=layer_id,
             experiment_id=target_exp,
-            since_ts=layer.experiment_start_ts,
+            since_ts=lower,
+            before_ts=int(until_ts) if until_ts is not None else None,
         )
 
         exposures_by_variant: dict[str, int] = {v: 0 for v in expected_ratios}

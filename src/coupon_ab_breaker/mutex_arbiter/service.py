@@ -47,6 +47,18 @@ class MutexArbiterService:
             TargetingRule.from_dict(row) for row in self._store.list_targeting_rules(layer_id)
         ]
 
+    def _fallback_variant_for(self, layer_id: str) -> str:
+        row = self._store.get_breaker_state(layer_id)
+        fallback = row.get("fallback_variant")
+        if fallback:
+            return str(fallback)
+        return str(self._policy.get("default_control_variant", "control"))
+
+    @staticmethod
+    def _is_strong_intervention(rule: TargetingRule) -> bool:
+        """BLACKLIST and MUTEX_DOMAIN are mandatory safety interventions allowed in HALF_OPEN."""
+        return rule.rule_type.upper() in {"BLACKLIST", "MUTEX_DOMAIN"}
+
     def assign_traffic(
         self,
         ctx: TrafficContext,
@@ -54,7 +66,9 @@ class MutexArbiterService:
         override_rules: Iterable[TargetingRule] | None = None,
     ) -> AssignmentReceipt:
         """Arbitrate targeting rules and hash bucket routing with breaker protection."""
-        base_route = self._hasher.route_user(user_id=ctx.user_id, layer_id=ctx.layer_id)
+        base_route = self._hasher.route_user(
+            user_id=ctx.user_id, layer_id=ctx.layer_id, request_ts=ctx.request_ts
+        )
         rules = list(override_rules) if override_rules is not None else self.list_rules(ctx.layer_id)
         rank_map = self._policy.get("rule_priority_order", DEFAULT_RULE_TYPE_RANK)
         winner, candidate_ids = arbitrate_matching_rules(rules, ctx, type_rank_map=rank_map)
@@ -64,16 +78,40 @@ class MutexArbiterService:
         matched_rule_id: str | None = None
         matched_rule_type: str | None = None
         forced_fallback = base_route.forced_control_fallback
+        probe_traffic = base_route.probe_traffic
         reason_code = base_route.reason_code
 
         if base_route.breaker_state == "OPEN":
             forced_fallback = True
+            probe_traffic = False
             reason_code = "CIRCUIT_BREAKER_OPEN"
             if winner is not None and winner.rule_type == "BLACKLIST":
                 matched_rule_id = winner.rule_id
                 matched_rule_type = winner.rule_type
                 variant_id = winner.target_variant
                 reason_code = "BLACKLIST_WITH_BREAKER_OPEN"
+        elif base_route.breaker_state == "HALF_OPEN":
+            # base_route already enforces the probe-only split: forced-control traffic
+            # carries forced_control_fallback=True and probe-bucket traffic False.
+            force_control = base_route.forced_control_fallback
+            if winner is not None and self._is_strong_intervention(winner):
+                # Necessary high-priority interventions still apply inside the probe window.
+                matched_rule_id = winner.rule_id
+                matched_rule_type = winner.rule_type
+                experiment_id = winner.experiment_id
+                variant_id = winner.target_variant
+                probe_traffic = variant_id != self._fallback_variant_for(ctx.layer_id)
+                forced_fallback = not probe_traffic
+                reason_code = f"HALF_OPEN_STRONG_INTERVENTION_{winner.rule_type}"
+            elif force_control:
+                forced_fallback = True
+                probe_traffic = False
+                reason_code = "HALF_OPEN_CONTROL_FALLBACK"
+            else:
+                # Non-intervention probe-bucket traffic keeps its natural arm.
+                forced_fallback = False
+                probe_traffic = True
+                reason_code = "HALF_OPEN_PROBE_BUCKET"
         elif winner is not None:
             matched_rule_id = winner.rule_id
             matched_rule_type = winner.rule_type
@@ -101,6 +139,7 @@ class MutexArbiterService:
             matched_rule_type=matched_rule_type,
             candidate_rule_ids=candidate_ids,
             reason_code=reason_code,
+            probe_traffic=probe_traffic,
         )
         if persist_receipt:
             self._store.record_assignment_receipt(receipt.to_dict())

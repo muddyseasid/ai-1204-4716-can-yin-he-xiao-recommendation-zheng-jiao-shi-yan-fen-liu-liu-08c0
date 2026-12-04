@@ -153,7 +153,10 @@ def dispatch_request(
         if verb == "GET" and path.startswith("/api/breaker/"):
             layer_id = path.split("/api/breaker/", 1)[1]
             snap = container.breaker.get_snapshot(layer_id)
-            return HTTPStatus.OK, {"breaker": snap.to_dict()}
+            return HTTPStatus.OK, {
+                "breaker": snap.to_dict(),
+                "probe_config": container.breaker.probe_config(),
+            }
 
         if verb == "POST" and path == "/api/breaker/transition":
             payload = _parse_json_body(body_bytes)
@@ -164,6 +167,9 @@ def dispatch_request(
                 reason_detail=str(payload.get("reason_detail", "triggered via HTTP API")),
                 expected_version=int(payload["expected_version"]),
                 fallback_variant=payload.get("fallback_variant"),
+                now_ts=(
+                    int(payload["now_ts"]) if payload.get("now_ts") is not None else None
+                ),
             )
             return HTTPStatus.OK, {"transition": decision.to_dict()}
 
@@ -175,6 +181,10 @@ def dispatch_request(
                 auto_enforce_breaker=bool(payload.get("auto_enforce_breaker", True)),
                 probe_user_ids=payload.get("probe_user_ids"),
                 probe_ts=payload.get("probe_ts"),
+                now_ts=(
+                    int(payload["now_ts"]) if payload.get("now_ts") is not None else None
+                ),
+                request_half_open_probe=bool(payload.get("request_half_open_probe", False)),
                 persist_verdict=bool(payload.get("persist_verdict", True)),
             )
             return HTTPStatus.OK, {"verdict": verdict.to_dict()}

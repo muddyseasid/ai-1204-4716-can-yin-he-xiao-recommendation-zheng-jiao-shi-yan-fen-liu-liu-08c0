@@ -5,7 +5,12 @@ from __future__ import annotations
 import unittest
 
 from coupon_ab_breaker.breaker_controller import BreakerControllerService
-from coupon_ab_breaker.core.exp_store import ExperimentStore, OptimisticLockError
+from coupon_ab_breaker.breaker_controller.circuit import build_probe_plan
+from coupon_ab_breaker.core.exp_store import (
+    ExperimentStore,
+    OptimisticLockError,
+    iso_to_timestamp,
+)
 from coupon_ab_breaker.cuped_estimator import CupedEstimatorService, RedemptionEventRecord
 from coupon_ab_breaker.layer_topology import (
     LayerTopologyService,
@@ -112,6 +117,27 @@ class TestBreakerController(unittest.TestCase):
                 reason_code="STALE_PROBE",
                 reason_detail="using stale version 1",
                 expected_version=1,
+                now_ts=self._after_cooldown(tripped.snapshot),
+            )
+
+    def test_manual_half_open_before_cooldown_is_rejected(self) -> None:
+        """Cooldown-not-elapsed must never enter HALF_OPEN; routing stays on the fallback."""
+        tripped = self.breaker.manual_transition(
+            layer_id="layer_brk",
+            target_state="OPEN",
+            reason_code="MANUAL_TRIP",
+            reason_detail="trip",
+            expected_version=1,
+        )
+        trip_ts = iso_to_timestamp(tripped.snapshot.tripped_at)
+        with self.assertRaises(ValueError):
+            self.breaker.manual_transition(
+                layer_id="layer_brk",
+                target_state="HALF_OPEN",
+                reason_code="EARLY_PROBE",
+                reason_detail="too early",
+                expected_version=2,
+                now_ts=trip_ts + 60,
             )
 
     def test_illegal_direct_open_to_closed_transition_raises_value_error(self) -> None:
@@ -132,7 +158,7 @@ class TestBreakerController(unittest.TestCase):
             )
 
     def test_half_open_probe_restores_closed_when_guardrails_pass(self) -> None:
-        self.breaker.manual_transition(
+        tripped = self.breaker.manual_transition(
             layer_id="layer_brk",
             target_state="OPEN",
             reason_code="MANUAL_TRIP",
@@ -145,6 +171,7 @@ class TestBreakerController(unittest.TestCase):
             reason_code="CANARY_PROBE",
             reason_detail="probe recovery",
             expected_version=2,
+            now_ts=self._after_cooldown(tripped.snapshot),
         )
         healthy_srm = self.srm.evaluate_observations(
             "layer_brk",
@@ -154,11 +181,147 @@ class TestBreakerController(unittest.TestCase):
                 ArmTrafficObservation("treatment_brk", 0.5, 495, 130),
             ],
         )
-        restored = self.breaker.evaluate_and_enforce(layer_id="layer_brk", srm_report=healthy_srm)
+        restored = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            srm_report=healthy_srm,
+            probe_sample_count=40,
+        )
         self.assertTrue(restored.transitioned)
         self.assertEqual(restored.previous_state, "HALF_OPEN")
         self.assertEqual(restored.new_state, "CLOSED")
         self.assertEqual(restored.triggered_by, "HALF_OPEN_PROBE_PASSED")
+
+    def test_half_open_keeps_probe_open_when_probe_sample_is_insufficient(self) -> None:
+        """Sample-starved probe stays HALF_OPEN and must not be closed on stale data."""
+        tripped = self.breaker.manual_transition(
+            layer_id="layer_brk",
+            target_state="OPEN",
+            reason_code="MANUAL_TRIP",
+            reason_detail="trip",
+            expected_version=1,
+        )
+        self.breaker.manual_transition(
+            layer_id="layer_brk",
+            target_state="HALF_OPEN",
+            reason_code="CANARY_PROBE",
+            reason_detail="probe recovery",
+            expected_version=2,
+            now_ts=self._after_cooldown(tripped.snapshot),
+        )
+        healthy_srm = self.srm.evaluate_observations(
+            "layer_brk",
+            "exp_brk",
+            [
+                ArmTrafficObservation("control", 0.5, 505, 120),
+                ArmTrafficObservation("treatment_brk", 0.5, 495, 130),
+            ],
+        )
+        holding = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            srm_report=healthy_srm,
+            probe_sample_count=5,
+        )
+        self.assertEqual(holding.previous_state, "HALF_OPEN")
+        self.assertEqual(holding.new_state, "HALF_OPEN")
+        self.assertEqual(holding.triggered_by, "HALF_OPEN_PROBE_INSUFFICIENT_SAMPLE")
+
+    def test_half_open_probe_failure_retrips_open(self) -> None:
+        tripped = self.breaker.manual_transition(
+            layer_id="layer_brk",
+            target_state="OPEN",
+            reason_code="MANUAL_TRIP",
+            reason_detail="trip",
+            expected_version=1,
+        )
+        self.breaker.manual_transition(
+            layer_id="layer_brk",
+            target_state="HALF_OPEN",
+            reason_code="CANARY_PROBE",
+            reason_detail="probe recovery",
+            expected_version=2,
+            now_ts=self._after_cooldown(tripped.snapshot),
+        )
+        bad_srm = self.srm.evaluate_observations(
+            "layer_brk",
+            "exp_brk",
+            [
+                ArmTrafficObservation("control", 0.5, 560, 200),
+                ArmTrafficObservation("treatment_brk", 0.5, 440, 50),
+            ],
+        )
+        failed = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            srm_report=bad_srm,
+            probe_sample_count=40,
+        )
+        self.assertEqual(failed.new_state, "OPEN")
+        self.assertEqual(failed.triggered_by, "HALF_OPEN_PROBE_FAILED")
+        self.assertEqual(failed.previous_state, "HALF_OPEN")
+        self.assertIsNone(failed.snapshot.probe_start_ts)
+
+    def test_enter_half_open_after_cooldown_releases_only_probe_share(self) -> None:
+        trip = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            srm_report=self.srm.evaluate_observations(
+                "layer_brk",
+                "exp_brk",
+                [
+                    ArmTrafficObservation("control", 0.5, 800, 200),
+                    ArmTrafficObservation("treatment_brk", 0.5, 200, 50),
+                ],
+            ),
+        )
+        self.assertEqual(trip.new_state, "OPEN")
+        trip_ts = iso_to_timestamp(trip.snapshot.tripped_at)
+        plan = build_probe_plan(
+            trip.snapshot,
+            now_ts=trip_ts + self.breaker.probe_config()["cooldown_seconds"] + 1,
+            cooldown_seconds=self.breaker.probe_config()["cooldown_seconds"],
+            probe_ratio=self.breaker.probe_config()["probe_ratio"],
+            probe_window_seconds=self.breaker.probe_config()["probe_window_seconds"],
+        )
+        self.assertTrue(plan.cooldown_satisfied)
+        self.assertLess(plan.probe_ratio, 0.2)
+
+        started = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            enter_half_open=True,
+            now_ts=plan.probe_start_ts,
+            probe_ratio=0.1,
+        )
+        self.assertEqual(started.previous_state, "OPEN")
+        self.assertEqual(started.new_state, "HALF_OPEN")
+        self.assertEqual(started.triggered_by, "HALF_OPEN_PROBE_STARTED")
+        self.assertEqual(started.snapshot.probe_ratio, 0.1)
+        self.assertEqual(started.snapshot.probe_start_ts, plan.probe_start_ts)
+        self.assertGreater(started.snapshot.version, trip.snapshot.version)
+
+    def test_enter_half_open_before_cooldown_stays_open(self) -> None:
+        trip = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            srm_report=self.srm.evaluate_observations(
+                "layer_brk",
+                "exp_brk",
+                [
+                    ArmTrafficObservation("control", 0.5, 800, 200),
+                    ArmTrafficObservation("treatment_brk", 0.5, 200, 50),
+                ],
+            ),
+        )
+        trip_ts = iso_to_timestamp(trip.snapshot.tripped_at)
+        early = self.breaker.evaluate_and_enforce(
+            layer_id="layer_brk",
+            enter_half_open=True,
+            now_ts=trip_ts + 30,
+        )
+        self.assertEqual(early.new_state, "OPEN")
+        self.assertFalse(early.probe.cooldown_satisfied)
+        self.assertIsNone(early.snapshot.probe_start_ts)
+
+    def _after_cooldown(self, snapshot) -> int:
+        trip_ts = iso_to_timestamp(snapshot.tripped_at)
+        self.assertIsNotNone(trip_ts)
+        return trip_ts + self.breaker.probe_config()["cooldown_seconds"] + 1
 
     def test_healthy_signals_keep_closed_without_spurious_version_bump(self) -> None:
         healthy_srm = self.srm.evaluate_observations(

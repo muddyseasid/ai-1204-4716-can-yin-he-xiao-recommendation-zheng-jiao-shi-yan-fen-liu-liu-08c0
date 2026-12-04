@@ -41,19 +41,40 @@ class CupedEstimatorService:
         events: Iterable[RedemptionEventRecord],
         control_variant: str = "control",
         treatment_variant: str = "treatment",
+        min_event_ts: int | None = None,
     ) -> CupedEstimateReport:
         min_p = float(self._policy.get("min_ips_propensity", 0.05))
         max_w = float(self._policy.get("max_ips_weight", 20.0))
+        event_list = list(events)
+        if min_event_ts is not None:
+            floor_ts = int(min_event_ts)
+            event_list = [ev for ev in event_list if ev.event_ts >= floor_ts]
         return compute_cuped_report(
             layer_id=layer_id,
             experiment_id=experiment_id,
             experiment_start_ts=experiment_start_ts,
-            events=events,
+            events=event_list,
             control_variant=control_variant,
             treatment_variant=treatment_variant,
             min_propensity=min_p,
             max_weight=max_w,
         )
+
+    def count_events_in_window(
+        self,
+        layer_id: str,
+        experiment_id: str,
+        start_ts: int,
+        end_ts: int,
+    ) -> int:
+        """Count persisted experiment events inside a half-open observed window."""
+        events = self._store.list_redemption_events(
+            layer_id=layer_id,
+            experiment_id=experiment_id,
+            since_ts=int(start_ts),
+            before_ts=int(end_ts),
+        )
+        return len(events)
 
     def evaluate_layer_from_store(
         self,
@@ -61,6 +82,7 @@ class CupedEstimatorService:
         experiment_id: str | None = None,
         control_variant: str | None = None,
         treatment_variant: str | None = None,
+        min_event_ts: int | None = None,
     ) -> CupedEstimateReport:
         row = self._store.get_layer(layer_id)
         if row is None:
@@ -91,6 +113,7 @@ class CupedEstimatorService:
             events=records,
             control_variant=ctrl,
             treatment_variant=trt,
+            min_event_ts=min_event_ts,
         )
 
     def extract_pit_covariates(

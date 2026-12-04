@@ -4,6 +4,7 @@ from coupon_ab_breaker.breaker_controller.contracts import (
     BreakerEvaluationInput,
     BreakerSnapshot,
     BreakerTransitionDecision,
+    HalfOpenProbePlan,
 )
 from coupon_ab_breaker.breaker_controller.service import BreakerControllerService
 
@@ -12,4 +13,5 @@ __all__ = [
     "BreakerEvaluationInput",
     "BreakerSnapshot",
     "BreakerTransitionDecision",
+    "HalfOpenProbePlan",
 ]
